@@ -926,8 +926,22 @@ impl RootView {
 
         // 接管 `Win+字母` 要等资源管理器重启才生效。这一段里按 Win+W 没反应，
         // 启动时就得说清，否则用户只会觉得「设了却没生效」。
+        //
+        // **不能在构造里就弹**：窗口的组件状态（`WindowState`）是
+        // `gpui_kit::open_window` 在我们这个视图返回**之后**才建出来的，构造期间
+        // 碰它会在启动瞬间 panic（`component window state is missing`）。所以
+        // 挂一个短任务，等窗口起来了再弹。
         if let Some(pending) = view.pending_shell_hotkey() {
-            window.push_notification((NotificationType::Warning, pending), cx);
+            let this = cx.entity().downgrade();
+            cx.spawn_in(window, async move |_weak, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
+                let _ = this.update_in(cx, |_view, window, cx| {
+                    window.push_notification((NotificationType::Warning, pending), cx);
+                });
+            })
+            .detach();
         }
 
         // 启动后查一次新版本：等窗口先画出来再查，不和启动抢带宽。
