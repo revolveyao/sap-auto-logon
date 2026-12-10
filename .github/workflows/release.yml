@@ -57,9 +57,15 @@ jobs:
 
       # 发布说明直接取 tag 的注解正文：打标签时用 `git tag -a v0.2.x -F 说明文件`。
       #
-      # `git cat-file -t` 是这里唯一可信的判据：ref 若是注释标签会返回 `tag`，
-      # 而浅克隆拿到的那种「指向提交的 ref」会返回 `commit`——那时 `%(contents)`
-      # 给的是提交标题，不是说明正文，静默用下去发布页就只有一行标题。
+      # 两件事都要做，别省：
+      #
+      # * **自己再取一次标签**。标签推送时 checkout 是按提交拉的
+      #   （`git fetch --depth=1 origin <sha>`），`refs/tags/vX` 这个 ref 根本不
+      #   存在——`for-each-ref` 于是读不到正文，发布页只剩一行提交标题（0.2.15
+      #   起每一版都是这么来的）。`fetch-tags: true` 也没救回来，见下一行兜底。
+      # * `git cat-file -t` 是唯一可信的判据：真注释标签返回 `tag`，而指向提交的
+      #   轻量 ref 返回 `commit`——那时 `%(contents)` 给的是提交标题，静默用下去
+      #   发布页就只有一行。
       #
       # 不走 `$GITHUB_OUTPUT` 的多行 heredoc——那条路实测只保留第一行，
       # 改成写文件再交给 gh，多行原样保留。
@@ -70,6 +76,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ref = "refs/tags/$env:GITHUB_REF_NAME"
+          git fetch --force --tags origin 2>$null
           $notes = $null
           if ("$(git cat-file -t $ref 2>$null)" -eq 'tag') {
             $notes = git for-each-ref --format='%(contents)' $ref
