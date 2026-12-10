@@ -13,7 +13,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::NotificationType;
 use gpui_kit::component::select::{Select, SelectEvent, SelectState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{ActiveTheme as _, IndexPath, Sizable as _, WindowExt as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, IndexPath, Sizable as _, WindowExt as _};
 use rust_i18n::t;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -619,30 +619,38 @@ impl RootView {
             )
         });
 
-        // 全局快捷键：管理器必须在有消息循环的线程上建（见 `platform::hotkey`
-        // 模块头），这里就是 gpui 的主线程。
-        let hotkey = match crate::platform::hotkey::Hotkey::start(&settings.shortcuts.open_window) {
-            Ok(hotkey) => Some(hotkey),
-            Err(error) => {
-                log::warn!("全局快捷键不可用：{error}");
-                None
+        // 全局快捷键**默认不启用**：第一次打开既不注册热键、也不写系统的禁用
+        // 列表、更不弹提示。勾了设置里那个开关才动系统（见 `set_hotkey_enabled`）。
+        let hotkey = if settings.shortcuts.enabled {
+            match crate::platform::hotkey::Hotkey::start(&settings.shortcuts.open_window) {
+                Ok(hotkey) => Some(hotkey),
+                Err(error) => {
+                    log::warn!("全局快捷键不可用：{error}");
+                    None
+                }
             }
+        } else {
+            None
         };
 
         // 配置是 `Win+W` 这类组合时它正被资源管理器占着（`RegisterHotKey` 直接返回
         // 「已被占用」）：把字母写进系统的 `DisabledHotkeys`，资源管理器下次启动就
-        // 不再占它。先摘掉上次为别的组合写进去的那一个，免得用户的外壳快捷键
-        // 一直少一个。
+        // 不再占它。启用的那一支才做这件事；关着的时候反而要把上次写进去的字母
+        // 摘回来——外壳快捷键该还给 Windows。
         let configured = settings.shortcuts.open_window.trim().to_string();
         let wanted = crate::platform::hotkey::win_letter(&configured);
-        release_shell_letter(&mut settings, wanted);
-        let in_effect = hotkey
-            .as_ref()
-            .is_some_and(|hotkey| hotkey.is_active_value(&configured));
-        if let Some(letter) = wanted {
-            if !in_effect {
-                suppress_shell_letter(&mut settings, letter);
+        if settings.shortcuts.enabled {
+            release_shell_letter(&mut settings, wanted);
+            let in_effect = hotkey
+                .as_ref()
+                .is_some_and(|hotkey| hotkey.is_active_value(&configured));
+            if let Some(letter) = wanted {
+                if !in_effect {
+                    suppress_shell_letter(&mut settings, letter);
+                }
             }
+        } else {
+            release_shell_letter(&mut settings, None);
         }
 
         // 应用级按键拦截：录制组合键与「按数字键登录」都要在全窗口范围里看按键，
@@ -923,26 +931,9 @@ impl RootView {
 
         view.start_tray_events(window, cx);
         view.start_hotkey_watch(cx);
-
-        // 接管 `Win+字母` 要等资源管理器重启才生效。这一段里按 Win+W 没反应，
-        // 启动时就得说清，否则用户只会觉得「设了却没生效」。
-        //
-        // **不能在构造里就弹**：窗口的组件状态（`WindowState`）是
-        // `gpui_kit::open_window` 在我们这个视图返回**之后**才建出来的，构造期间
-        // 碰它会在启动瞬间 panic（`component window state is missing`）。所以
-        // 挂一个短任务，等窗口起来了再弹。
-        if let Some(pending) = view.pending_shell_hotkey() {
-            let this = cx.entity().downgrade();
-            cx.spawn_in(window, async move |_weak, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(500))
-                    .await;
-                let _ = this.update_in(cx, |_view, window, cx| {
-                    window.push_notification((NotificationType::Warning, pending), cx);
-                });
-            })
-            .detach();
-        }
+        // 启动时**不**弹任何与快捷键有关的提示：默认没启用，要弹也只在用户自己
+        // 勾上开关的那一刻弹（见 `set_hotkey_enabled`）。顺带一提，构造期间也
+        // 不能碰 `window.push_notification`——组件状态要等本视图返回之后才建。
 
         // 启动后查一次新版本：等窗口先画出来再查，不和启动抢带宽。
         // 没有新版本、或者根本没网，都保持安静——开机弹一句「已经是最新」是噪音。
@@ -1046,6 +1037,59 @@ impl RootView {
         .detach();
     }
 
+    /// 「启用全局快捷键」开关。
+    ///
+    /// 勾上才注册、也才在需要时接管 `Win+字母`（写系统的 `DisabledHotkeys`）；
+    /// 取消就整个摘掉，连那个字母也还给 Windows——只有我们加的才摘。
+    fn set_hotkey_enabled(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.shortcuts.enabled = enabled;
+        let _ = self.settings.save();
+        self.hotkey_recording = false;
+        self.hotkey_hint = None;
+
+        if !enabled {
+            // 丢掉运行时状态即撤销注册（manager 一 drop，注册随之失效）。
+            self.hotkey = None;
+            release_shell_letter(&mut self.settings, None);
+            let message = t!("app.hotkey_disabled").to_string();
+            self.status = message.clone();
+            self.toast(message, NotificationType::Success, window, cx);
+            cx.notify();
+            return;
+        }
+
+        let configured = self.settings.shortcuts.open_window.trim().to_string();
+        let wanted = crate::platform::hotkey::win_letter(&configured);
+        self.hotkey = match crate::platform::hotkey::Hotkey::start(&configured) {
+            Ok(hotkey) => Some(hotkey),
+            Err(error) => {
+                log::warn!("全局快捷键不可用：{error}");
+                None
+            }
+        };
+        let in_effect = self
+            .hotkey
+            .as_ref()
+            .is_some_and(|hotkey| hotkey.is_active_value(&configured));
+
+        let (message, kind) = if let Some(letter) = wanted {
+            release_shell_letter(&mut self.settings, wanted);
+            if !in_effect && suppress_shell_letter(&mut self.settings, letter) {
+                // 接管写进去了，但资源管理器得下次启动才读它。
+                let pending = t!("app.hotkey_shell_pending").to_string();
+                self.hotkey_hint = Some(pending.clone());
+                (pending, NotificationType::Warning)
+            } else {
+                (t!("app.hotkey_enabled").to_string(), NotificationType::Success)
+            }
+        } else {
+            (t!("app.hotkey_enabled").to_string(), NotificationType::Success)
+        };
+        self.status = message.clone();
+        self.toast(message, kind, window, cx);
+        cx.notify();
+    }
+
     /// 应用级按键拦截：录制组合键，或者主窗口里按 1-9 直连固定的快捷方式。
     ///
     /// 拦截器在任何窗口、任何焦点下都会触发，所以这两条判断都得写在这里：
@@ -1081,6 +1125,10 @@ impl RootView {
 
     /// 「录制」按钮被点：接下来按下的组合键都算它的。
     fn start_hotkey_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 没启用就没什么可录的（按钮本来就是灰的，这里兜一道）。
+        if !self.settings.shortcuts.enabled {
+            return;
+        }
         // 没有弹框时录制态没有任何界面能反映它，进入就只会吞按键。
         if !window.has_active_dialog(cx) {
             return;
@@ -1201,10 +1249,13 @@ impl RootView {
         cx.notify();
     }
 
-    /// 配置的 `Win+字母` 还没接管过来（等资源管理器重启）时的说明文字。
+    /// 配置的 `Win+字母` 还没接管过来（等资源管理器重启）时的说明：一句短的。
     ///
-    /// 返回 `None` 表示没有这件事：组合不是 `Win+字母`，或者它已经生效了。
+    /// 返回 `None` 表示没有这件事：没启用、组合不是 `Win+字母`，或者它已经生效了。
     fn pending_shell_hotkey(&self) -> Option<String> {
+        if !self.settings.shortcuts.enabled {
+            return None;
+        }
         let configured = self.settings.shortcuts.open_window.trim();
         // 不是 `Win+字母` 就没有「接管」这回事。
         crate::platform::hotkey::win_letter(configured)?;
@@ -1212,13 +1263,7 @@ impl RootView {
         if hotkey.is_active_value(configured) {
             return None;
         }
-        let mut text = t!("app.hotkey_shell_pending").to_string();
-        // 这段时间里用户总得有个能用的键：把备用组合一起说出来。
-        if hotkey.fallback_used() && !hotkey.actual().is_empty() {
-            text.push(' ');
-            text.push_str(&t!("app.hotkey_fallback", key = hotkey.actual()));
-        }
-        Some(text)
+        Some(t!("app.hotkey_shell_pending").to_string())
     }
 
     /// 登录「最近登录」里固定的第 `index` 个（从 0 数）。没有这个位置返回 `false`。
@@ -1485,11 +1530,40 @@ impl RootView {
     }
 
     fn remember_recent(&mut self, service_id: &str) {
+        // 设成「禁止最近登录显示」的系统：登录成功也不进最近区。
+        // 这条只管自动记录；用户自己把它固定下来仍会出现在最近区（那是明确动作）。
+        if self
+            .settings
+            .no_recent
+            .iter()
+            .any(|id| id == service_id)
+        {
+            return;
+        }
         let mut recent = self.settings.window.recent.clone();
         recent.retain(|id| id != service_id);
         recent.insert(0, service_id.to_string());
         recent.truncate(6);
         self.settings.window.recent = recent;
+        let _ = self.settings.save();
+    }
+
+    /// 右键菜单：本轮「禁止最近登录显示」/「开启最近登录显示」。
+    ///
+    /// 禁止时顺手把它从现在最近区里拿掉——不然得等下次登录才看出效果；
+    /// 固定项不动：固定是用户明确的动作，优先级高于这条自动记录规则。
+    fn toggle_recent_ban(&mut self, service_id: &str) {
+        if self
+            .settings
+            .no_recent
+            .iter()
+            .any(|id| id == service_id)
+        {
+            self.settings.no_recent.retain(|id| id != service_id);
+        } else {
+            self.settings.no_recent.push(service_id.to_string());
+            self.settings.window.recent.retain(|id| id != service_id);
+        }
         let _ = self.settings.save();
     }
 
@@ -1714,7 +1788,7 @@ impl RootView {
                         .child(div().flex_1().child(Input::new(&workdir)))
                         .child(
                             Button::new("pick-edit-workdir")
-                                .label("…")
+                                .label("📁")
                                 .on_click(move |_, window, cx| {
                                     pick_this.update(cx, |view, cx| {
                                         view.pick_workdir(true, window, cx);
@@ -2767,7 +2841,9 @@ impl RootView {
                     t!("app.global_hotkey").to_string(),
                     {
                         let record_this = this.clone();
+                        let enable_this = this.clone();
                         let record_view = this.read(cx);
+                        let enabled = record_view.settings.shortcuts.enabled;
                         let recording = record_view.hotkey_recording;
                         let configured = record_view.settings.shortcuts.open_window.clone();
                         let fallback = record_view
@@ -2783,10 +2859,11 @@ impl RootView {
                             .hotkey
                             .as_ref()
                             .is_some_and(|hotkey| hotkey.is_active());
-                        // 说明文字按当前状态挑：录制中讲操作，接管中/失效/回退如实说，
-                        // 平时只讲这个快捷键是干什么的。
+                        // 一行短说明：勾选与否 → 录制中 → 接管中 → 回退 → 不可用。
+                        // 长了会被弹框裁掉，宁可信短。
                         let hint = match record_view.hotkey_hint.as_ref() {
                             Some(hint) => hint.clone(),
+                            None if !enabled => t!("app.hotkey_disabled_hint").to_string(),
                             None if recording => t!("app.hotkey_recording_hint").to_string(),
                             None => match record_view.pending_shell_hotkey() {
                                 Some(pending) => pending,
@@ -2806,19 +2883,42 @@ impl RootView {
                         } else {
                             configured
                         };
-                        let button = Button::new("hotkey-record").label(label);
+                        // 没勾选时按钮不可点：注册这件事得用户自己点头。
+                        let button = Button::new("hotkey-record")
+                            .label(label)
+                            .disabled(!enabled);
                         let button = if recording { button.primary() } else { button };
                         div()
                             .flex()
                             .flex_col()
                             .gap(rems(0.25))
-                            .child(button.on_click(move |_, window, cx| {
-                                record_this.update(cx, |view, cx| {
-                                    view.start_hotkey_record(window, cx)
-                                });
-                            }))
+                            .min_w_0()
                             .child(
                                 div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(rems(0.5))
+                                    .child(
+                                        Checkbox::new("set-hotkey-enabled")
+                                            .checked(enabled)
+                                            .label(t!("app.enabled").to_string())
+                                            .on_click(move |value: &bool, window, cx| {
+                                                let on = *value;
+                                                enable_this.update(cx, |view, cx| {
+                                                    view.set_hotkey_enabled(on, window, cx)
+                                                });
+                                            }),
+                                    )
+                                    .child(button.on_click(move |_, window, cx| {
+                                        record_this.update(cx, |view, cx| {
+                                            view.start_hotkey_record(window, cx)
+                                        });
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
                                     .text_size(rems(0.625))
                                     .text_color(muted)
                                     .child(hint),
@@ -4068,7 +4168,7 @@ impl RootView {
                             .child(div().flex_1().child(Input::new(&workdir)))
                             .child(
                                 Button::new("pick-new-workdir")
-                                    .label("…")
+                                    .label("📁")
                                     .on_click(move |_, window, cx| {
                                         pick_this.update(cx, |view, cx| {
                                             view.pick_workdir(false, window, cx);
@@ -4450,6 +4550,7 @@ impl RootView {
 
         // 右键菜单：最近区与分组区的「删除」语义不同。
         let pinned = self.settings.window.pinned.contains(&service.uuid);
+        let banned = self.settings.no_recent.iter().any(|id| id == &service.uuid);
         let this = cx.entity().clone();
         let uuid_menu = uuid.clone();
         card.context_menu(move |menu, _window, _cx| {
@@ -4460,6 +4561,7 @@ impl RootView {
                 let edit_this = this.clone();
                 let alias_this = this.clone();
                 let pin_this = this.clone();
+                let ban_this = this.clone();
                 let up_this = this.clone();
                 let down_this = this.clone();
                 let recent_this = this.clone();
@@ -4470,6 +4572,7 @@ impl RootView {
                 let uuid_role = sid.clone();
                                 let role_this = this.clone();
                 let uuid_pin = uuid_menu.clone();
+                let uuid_ban = uuid_menu.clone();
                 let uuid_up = uuid_menu.clone();
                 let uuid_down = uuid_menu.clone();
                 let uuid_recent = uuid_menu.clone();
@@ -4536,6 +4639,16 @@ impl RootView {
                         },
                     ),
                 )
+                .item(
+                    PopupMenuItem::new(if banned { t!("app.show_recent").to_string() } else { t!("app.hide_recent").to_string() }).on_click(
+                        move |_, _window, cx| {
+                            ban_this.update(cx, |view, cx| {
+                                view.toggle_recent_ban(&uuid_ban);
+                                cx.notify();
+                            });
+                        },
+                    ),
+                )
                 .separator()
                 .item(PopupMenuItem::new(t!("app.move_up").to_string()).on_click(move |_, _window, cx| {
                     up_this.update(cx, |view, cx| {
@@ -4565,6 +4678,7 @@ impl RootView {
                 let show_this = this.clone();
                 let edit_this = this.clone();
                 let pin_this = this.clone();
+                let ban_this = this.clone();
                 let delete_this = this.clone();
                 let uuid_password = uuid_menu.clone();
                 let uuid_show = uuid_menu.clone();
@@ -4573,6 +4687,7 @@ impl RootView {
                                 let role_this = this.clone();
                 let uuid_edit = uuid_menu.clone();
                 let uuid_pin = uuid_menu.clone();
+                let uuid_ban = uuid_menu.clone();
                 let uuid_delete = uuid_menu.clone();
 
                 let uuid_login = uuid_menu.clone();
@@ -4632,6 +4747,16 @@ impl RootView {
                         move |_, _window, cx| {
                             pin_this.update(cx, |view, cx| {
                                 view.toggle_pin(&uuid_pin);
+                                cx.notify();
+                            });
+                        },
+                    ),
+                )
+                .item(
+                    PopupMenuItem::new(if banned { t!("app.show_recent").to_string() } else { t!("app.hide_recent").to_string() }).on_click(
+                        move |_, _window, cx| {
+                            ban_this.update(cx, |view, cx| {
+                                view.toggle_recent_ban(&uuid_ban);
                                 cx.notify();
                             });
                         },

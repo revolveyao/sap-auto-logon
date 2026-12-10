@@ -73,8 +73,8 @@ app:
     en: "New shortcut"
     zh-CN: "新建快捷方式"
   edit_params:
-    en: "Edit parameters…"
-    zh-CN: "编辑参数…"
+    en: "Edit parameters"
+    zh-CN: "编辑参数"
   password:
     en: "Password"
     zh-CN: "密码"
@@ -88,14 +88,14 @@ app:
     en: "Password copied"
     zh-CN: "密码已复制"
   show_password:
-    en: "Show password…"
-    zh-CN: "显示密码…"
+    en: "Show password"
+    zh-CN: "显示密码"
   no_saved_password:
     en: "No password saved for this shortcut"
     zh-CN: "这条还没有保存密码"
   set_password_menu:
-    en: "Set password…"
-    zh-CN: "设置密码…"
+    en: "Set password"
+    zh-CN: "设置密码"
   pin:
     en: "Pin to recent"
     zh-CN: "固定到最近"
@@ -297,24 +297,36 @@ app:
   global_hotkey:
     en: "Global shortcut"
     zh-CN: "全局快捷键"
+  enabled:
+    en: "Enable"
+    zh-CN: "启用"
   global_hotkey_hint:
-    en: "Press it anywhere to bring this window to the front."
-    zh-CN: "在任何窗口里按下都回到主窗口。"
+    en: "Press it anywhere to bring this window back."
+    zh-CN: "任何窗口里按下都回到主窗口。"
+  hotkey_disabled_hint:
+    en: "Off — tick Enable to use it."
+    zh-CN: "未启用。"
+  hotkey_enabled:
+    en: "Global shortcut enabled"
+    zh-CN: "全局快捷键已启用"
+  hotkey_disabled:
+    en: "Global shortcut off"
+    zh-CN: "全局快捷键已关闭"
   hotkey_idle:
     en: "Click to record"
     zh-CN: "点击录制"
   hotkey_recording:
-    en: "Press the combination…"
-    zh-CN: "请按下组合键…"
+    en: "Press the combination"
+    zh-CN: "请按下组合键"
   hotkey_recording_hint:
     en: "Esc cancels, Backspace clears it."
     zh-CN: "Esc 取消，Backspace 清除。"
   hotkey_needs_modifier:
-    en: "Press a full combination: Ctrl, Alt or Win plus a key"
-    zh-CN: "请按下完整的组合键：Ctrl / Alt / Win 加一个键"
+    en: "Hold Ctrl, Alt or Win with a key"
+    zh-CN: "请加 Ctrl / Alt / Win 再按一个键"
   hotkey_occupied:
-    en: "That combination is taken by another program"
-    zh-CN: "这个组合已被别的程序占用"
+    en: "That combination is taken"
+    zh-CN: "该组合已被占用"
   hotkey_saved:
     en: "Global shortcut updated"
     zh-CN: "全局快捷键已更新"
@@ -322,14 +334,14 @@ app:
     en: "Global shortcut cleared"
     zh-CN: "全局快捷键已清除"
   hotkey_fallback:
-    en: "The configured combination was taken; %{key} is active"
-    zh-CN: "配置的组合被占用，当前生效的是 %{key}"
+    en: "Taken; using %{key}"
+    zh-CN: "原组合被占，暂用 %{key}"
   hotkey_shell_pending:
-    en: "Combinations with Win belong to the Windows shell: disabled for the shell — restart Explorer (or sign out) to take it over"
-    zh-CN: "Win 组合归系统外壳所有：已从外壳禁用，重启资源管理器（或重新登录）后生效"
+    en: "Restart Explorer (or sign out) to take effect"
+    zh-CN: "重启资源管理器后生效"
   hotkey_unavailable:
-    en: "No combination is active right now — record another one"
-    zh-CN: "当前没有生效的组合，请重新录制一个"
+    en: "None active — record another"
+    zh-CN: "没有生效的组合，重新录一个"
   number_keys:
     en: "Number keys"
     zh-CN: "数字键"
@@ -339,6 +351,12 @@ app:
   number_keys_hint:
     en: "In the main window, the small number on a pinned card is its key."
     zh-CN: "主窗口里按下卡片上的数字，就登录那个固定项。"
+  hide_recent:
+    en: "Hide from recent"
+    zh-CN: "禁止最近登录显示"
+  show_recent:
+    en: "Show in recent again"
+    zh-CN: "开启最近登录显示"
   recent_numbered:
     en: "Recent · 1-9 log on"
     zh-CN: "最近登录 · 数字键 1-9"
@@ -355,8 +373,8 @@ app:
     en: "Update failed: %{error}"
     zh-CN: "更新失败：%{error}"
   update_downloading:
-    en: "Downloading the installer…"
-    zh-CN: "正在下载安装包…"
+    en: "Downloading the installer"
+    zh-CN: "正在下载安装包"
   update_install:
     en: "Download and install"
     zh-CN: "下载并安装"
@@ -478,8 +496,8 @@ app:
     en: "Clipboard is not a valid theme"
     zh-CN: "剪贴板里不是有效的主题"
   set_role:
-    en: "System role…"
-    zh-CN: "设置角色…"
+    en: "System role"
+    zh-CN: "设置角色"
   role_auto:
     en: "Follow detection"
     zh-CN: "跟随识别"
@@ -526,8 +544,8 @@ app:
     en: "Open window"
     zh-CN: "打开主窗口"
   tray_settings:
-    en: "Settings…"
-    zh-CN: "设置…"
+    en: "Settings"
+    zh-CN: "设置"
   tray_quit:
     en: "Quit"
     zh-CN: "退出"
@@ -563,8 +581,8 @@ app:
     en: "Password"
     zh-CN: "密码"
   set_alias:
-    en: "Set alias…"
-    zh-CN: "设置别名…"
+    en: "Set alias"
+    zh-CN: "设置别名"
   alias_hint:
     en: "Stored locally only — it never changes the SAP GUI configuration. Clear it to restore the original name."
     zh-CN: "只存本地，不改 SAP GUI 配置；清空即恢复原名。"
@@ -572,8 +590,8 @@ app:
     en: "Alias, leave empty to clear"
     zh-CN: "别名，留空即清除"
   launching:
-    en: "Starting %{name}…"
-    zh-CN: "正在启动 %{name}…"
+    en: "Starting %{name}"
+    zh-CN: "正在启动 %{name}"
   launching_hint:
     en: "Handing over to SAP Logon, the window will close automatically."
     zh-CN: "正在交给 SAP Logon 启动，稍后自动关闭。"

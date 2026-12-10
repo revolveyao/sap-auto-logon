@@ -34,6 +34,11 @@ pub struct AppSettings {
     /// 放顶层而不是 window 段：它不是窗口状态，清窗口位置时不该一起丢。
     #[serde(default)]
     pub aliases: HashMap<String, String>,
+    /// 「禁止最近登录显示」的快捷方式 uuid：登录成功后**不**再进最近登录区。
+    ///
+    /// 和别名一样只存本地、按 uuid 记。用户想清空也可以直接手改这一项。
+    #[serde(default)]
+    pub no_recent: Vec<String>,
     /// 系统角色手动指定：系统标识（SID）→ dev/qas/prd/other。
     /// 键是 SID：同一台系统的所有快捷方式与任务栏图标共用同一个角色。
     #[serde(default)]
@@ -50,6 +55,7 @@ impl Default for AppSettings {
             shortcuts: Shortcuts::default(),
             window: WindowState::default(),
             aliases: HashMap::new(),
+            no_recent: Vec::new(),
             roles: HashMap::new(),
         }
     }
@@ -164,17 +170,20 @@ impl Default for Sap {
 
 /// 默认全局快捷键：`Win+W`。
 ///
-/// `Win+字母` 这一族由资源管理器自己注册（`Win+W` 在 Win11 上开小组件），
-/// `RegisterHotKey` 抢不过它；所以要在系统的 `DisabledHotkeys` 里把它让出来
-/// （见 `platform::hotkey` 与 [`Shortcuts::suppressed`]），资源管理器下次启动生效。
-/// 启动时注册不上还会走一遍备用组合，用户当场就有能用的键。
+/// 默认**不启用**（见 [`Shortcuts::enabled`]）：勾了开关才注册，也才动系统的
+/// `DisabledHotkeys`。`Win+字母` 这一族由资源管理器自己注册（`Win+W` 在 Win11 上
+/// 开小组件），`RegisterHotKey` 抢不过它；要接管就得把字母写进 `DisabledHotkeys`，
+/// 那得等资源管理器下次启动才生效，所以不适合在第一次打开时悄悄做。
 pub const DEFAULT_OPEN_WINDOW_HOTKEY: &str = "Win+W";
 
 /// 快捷键类设置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Shortcuts {
-    /// 全局「打开主窗口」的组合；空 = 不注册。
+    /// 全局快捷键总开关。默认关：第一次打开既不注册热键、也不写系统禁用列表、
+    /// 更不弹提示。勾选之后才动系统。
+    pub enabled: bool,
+    /// 全局「打开主窗口」的组合；空 = 启用也不注册。
     ///
     /// 存的是给人看的写法（`Win+W`），解析与注册在 `platform::hotkey` 里做
     /// ——配置只负责记住用户按下的那个组合。
@@ -192,6 +201,7 @@ pub struct Shortcuts {
 impl Default for Shortcuts {
     fn default() -> Self {
         Self {
+            enabled: false,
             open_window: DEFAULT_OPEN_WINDOW_HOTKEY.into(),
             number_keys: true,
             suppressed: String::new(),
