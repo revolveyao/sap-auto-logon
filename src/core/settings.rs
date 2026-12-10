@@ -12,7 +12,12 @@ use crate::core::paths;
 
 /// 配置版本：需要**一次性**改掉已保存的值时递增。
 /// 1：默认窗口宽度改成「刚好一行四张卡」，旧的 `window.bounds` 会让它看起来没生效。
-const REVISION: u32 = 1;
+/// 2：默认全局快捷键改成 `Win+W`，存着旧默认值的要一起改掉。
+const REVISION: u32 = 2;
+
+/// 0.2.21 之前内置的默认快捷键。只用来认「这是老默认值」——用户自己挑的那个组合
+/// 不该被版本升级改掉。
+const LEGACY_OPEN_WINDOW_HOTKEY: &str = "Ctrl+Alt+L";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -23,6 +28,7 @@ pub struct AppSettings {
     pub general: General,
     pub behavior: Behavior,
     pub sap: Sap,
+    pub shortcuts: Shortcuts,
     pub window: WindowState,
     /// 快捷方式别名：uuid → 显示名。只存本地，绝不写回 SAP GUI 的配置。
     /// 放顶层而不是 window 段：它不是窗口状态，清窗口位置时不该一起丢。
@@ -41,6 +47,7 @@ impl Default for AppSettings {
             general: General::default(),
             behavior: Behavior::default(),
             sap: Sap::default(),
+            shortcuts: Shortcuts::default(),
             window: WindowState::default(),
             aliases: HashMap::new(),
             roles: HashMap::new(),
@@ -155,6 +162,43 @@ impl Default for Sap {
     }
 }
 
+/// 默认全局快捷键：`Win+W`。
+///
+/// `Win+字母` 这一族由资源管理器自己注册（`Win+W` 在 Win11 上开小组件），
+/// `RegisterHotKey` 抢不过它；所以要在系统的 `DisabledHotkeys` 里把它让出来
+/// （见 `platform::hotkey` 与 [`Shortcuts::suppressed`]），资源管理器下次启动生效。
+/// 启动时注册不上还会走一遍备用组合，用户当场就有能用的键。
+pub const DEFAULT_OPEN_WINDOW_HOTKEY: &str = "Win+W";
+
+/// 快捷键类设置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Shortcuts {
+    /// 全局「打开主窗口」的组合；空 = 不注册。
+    ///
+    /// 存的是给人看的写法（`Win+W`），解析与注册在 `platform::hotkey` 里做
+    /// ——配置只负责记住用户按下的那个组合。
+    pub open_window: String,
+    /// 主窗口里按 1-9 直接登录「最近登录」里固定的第 N 个。
+    pub number_keys: bool,
+    /// 我们写进系统 `DisabledHotkeys` 的那个字母（空 = 没动过）。
+    ///
+    /// 只记**我们自己加的**那一个：`DisabledHotkeys` 是一个字母集合，用户可能
+    /// 早就为别的原因设过别的字母。没有这个记号就分不清，而猜错的后果是删掉
+    /// 用户的设置——换键或关掉这个功能时**只能摘掉自己加的那个**。
+    pub suppressed: String,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self {
+            open_window: DEFAULT_OPEN_WINDOW_HOTKEY.into(),
+            number_keys: true,
+            suppressed: String::new(),
+        }
+    }
+}
+
 impl AppSettings {
     /// 界面语言：空字符串表示跟随系统，只有中英两套文案。
     pub fn locale(&self) -> &'static str {
@@ -182,8 +226,15 @@ impl AppSettings {
             }
         };
         if settings.revision.unwrap_or(0) < REVISION {
-            // 旧版本把窗口尺寸一直存着，新默认值会被它盖掉：升级时清一次位置尺寸。
-            settings.window.bounds = None;
+            let from = settings.revision.unwrap_or(0);
+            if from < 1 {
+                // 旧版本把窗口尺寸一直存着，新默认值会被它盖掉：升级时清一次位置尺寸。
+                settings.window.bounds = None;
+            }
+            if from < 2 && settings.shortcuts.open_window == LEGACY_OPEN_WINDOW_HOTKEY {
+                // 只改「还存着老默认值」的那一份：用户自己挑过的组合不动。
+                settings.shortcuts.open_window = DEFAULT_OPEN_WINDOW_HOTKEY.to_string();
+            }
             settings.revision = Some(REVISION);
         }
         settings

@@ -1,6 +1,6 @@
 [package]
 name = "sap-auto-logon"
-version = "0.2.20"
+version = "0.2.21"
 edition = "2021"
 description = "SAP Auto Logon"
 license = "MIT"
@@ -9,7 +9,7 @@ build = "build.rs"
 [dependencies]
 # 唯一框架依赖。gpui-pre + gpui-base + gpui-component + gpui-kit-assets 由它引入，
 # 不要再单独声明 `gpui` / `gpui-component`：那会编出两套 GPUI，Entity 传不过去。
-gpui-kit = "0.10.0"
+gpui-kit = "0.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
@@ -29,6 +29,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 tray-icon = "0.26"
+# 全局快捷键。没有自己调 `RegisterHotKey`：它要挂在一个消息循环上，写错的表现
+# 是「注册成功但永远收不到事件」——按下没反应，日志里也什么都没有。
+global-hotkey = "0.6"
 # 托盘事件从回调线程投递到 gpui 主线程的通道。
 async-channel = "2"
 winreg = "0.56"

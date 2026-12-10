@@ -294,6 +294,54 @@ app:
   taskbar_group_failed:
     en: "Could not write the setting (locked by policy?)"
     zh-CN: "写入失败（可能被组策略锁定）"
+  global_hotkey:
+    en: "Global shortcut"
+    zh-CN: "全局快捷键"
+  global_hotkey_hint:
+    en: "Press it anywhere to bring this window to the front."
+    zh-CN: "在任何窗口里按下都回到主窗口。"
+  hotkey_idle:
+    en: "Click to record"
+    zh-CN: "点击录制"
+  hotkey_recording:
+    en: "Press the combination…"
+    zh-CN: "请按下组合键…"
+  hotkey_recording_hint:
+    en: "Esc cancels, Backspace clears it."
+    zh-CN: "Esc 取消，Backspace 清除。"
+  hotkey_needs_modifier:
+    en: "Press a full combination: Ctrl, Alt or Win plus a key"
+    zh-CN: "请按下完整的组合键：Ctrl / Alt / Win 加一个键"
+  hotkey_occupied:
+    en: "That combination is taken by another program"
+    zh-CN: "这个组合已被别的程序占用"
+  hotkey_saved:
+    en: "Global shortcut updated"
+    zh-CN: "全局快捷键已更新"
+  hotkey_cleared:
+    en: "Global shortcut cleared"
+    zh-CN: "全局快捷键已清除"
+  hotkey_fallback:
+    en: "The configured combination was taken; %{key} is active"
+    zh-CN: "配置的组合被占用，当前生效的是 %{key}"
+  hotkey_shell_pending:
+    en: "Combinations with Win belong to the Windows shell: disabled for the shell — restart Explorer (or sign out) to take it over"
+    zh-CN: "Win 组合归系统外壳所有：已从外壳禁用，重启资源管理器（或重新登录）后生效"
+  hotkey_unavailable:
+    en: "No combination is active right now — record another one"
+    zh-CN: "当前没有生效的组合，请重新录制一个"
+  number_keys:
+    en: "Number keys"
+    zh-CN: "数字键"
+  number_keys_enable:
+    en: "Log on to pinned shortcuts with 1-9"
+    zh-CN: "按 1-9 直接登录固定项"
+  number_keys_hint:
+    en: "In the main window, the small number on a pinned card is its key."
+    zh-CN: "主窗口里按下卡片上的数字，就登录那个固定项。"
+  recent_numbered:
+    en: "Recent · 1-9 log on"
+    zh-CN: "最近登录 · 数字键 1-9"
   check_update:
     en: "Check for updates"
     zh-CN: "检查更新"

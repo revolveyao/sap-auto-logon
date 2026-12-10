@@ -460,11 +460,24 @@ pub struct RootView {
     update: Entity<UpdateFlow>,
     /// 每次启动自动检查更新。
     set_auto_check: Entity<bool>,
+    /// 全局快捷键的运行时状态。`None` = 管理器都没建起来（系统拒绝），
+    /// 此时录制按钮会如实说「不可用」。
+    hotkey: Option<crate::platform::hotkey::Hotkey>,
+    /// 设置弹框里正等用户按下组合键。录制期间按键整场归我们，
+    /// 见 `on_keystroke`。
+    hotkey_recording: bool,
+    /// 录制态与上一次失败的原因，显示在录制按钮下面。
+    hotkey_hint: Option<String>,
+    /// 应用级按键拦截：录制组合键、主窗口里按数字键登录都靠它。
+    ///
+    /// 不用 `capture_key_down` 挂在根元素上：那只在焦点落进本视图时触发，
+    /// 而录制时焦点在弹框上。拦截器与焦点无关。
+    _keystrokes: Subscription,
 }
 
 impl RootView {
     pub fn new(
-        settings: AppSettings,
+        mut settings: AppSettings,
         tray: Option<crate::platform::tray::Tray>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -606,6 +619,43 @@ impl RootView {
             )
         });
 
+        // 全局快捷键：管理器必须在有消息循环的线程上建（见 `platform::hotkey`
+        // 模块头），这里就是 gpui 的主线程。
+        let hotkey = match crate::platform::hotkey::Hotkey::start(&settings.shortcuts.open_window) {
+            Ok(hotkey) => Some(hotkey),
+            Err(error) => {
+                log::warn!("全局快捷键不可用：{error}");
+                None
+            }
+        };
+
+        // 配置是 `Win+W` 这类组合时它正被资源管理器占着（`RegisterHotKey` 直接返回
+        // 「已被占用」）：把字母写进系统的 `DisabledHotkeys`，资源管理器下次启动就
+        // 不再占它。先摘掉上次为别的组合写进去的那一个，免得用户的外壳快捷键
+        // 一直少一个。
+        let configured = settings.shortcuts.open_window.trim().to_string();
+        let wanted = crate::platform::hotkey::win_letter(&configured);
+        release_shell_letter(&mut settings, wanted);
+        let in_effect = hotkey
+            .as_ref()
+            .is_some_and(|hotkey| hotkey.is_active_value(&configured));
+        if let Some(letter) = wanted {
+            if !in_effect {
+                suppress_shell_letter(&mut settings, letter);
+            }
+        }
+
+        // 应用级按键拦截：录制组合键与「按数字键登录」都要在全窗口范围里看按键，
+        // 而它们都不能依赖焦点落在某个元素上。
+        let keystroke_view = cx.entity().downgrade();
+        let keystrokes = cx.intercept_keystrokes(move |event, window, cx| {
+            keystroke_view
+                .update(cx, |view, cx| {
+                    view.on_keystroke(&event.keystroke, window, cx)
+                })
+                .ok();
+        });
+
         let mut view = Self {
             settings,
             landscape: None,
@@ -671,6 +721,10 @@ impl RootView {
             },
             update,
             set_auto_check,
+            hotkey,
+            hotkey_recording: false,
+            hotkey_hint: None,
+            _keystrokes: keystrokes,
         };
         view.reload(cx);
 
@@ -868,6 +922,13 @@ impl RootView {
         .detach();
 
         view.start_tray_events(window, cx);
+        view.start_hotkey_watch(cx);
+
+        // 接管 `Win+字母` 要等资源管理器重启才生效。这一段里按 Win+W 没反应，
+        // 启动时就得说清，否则用户只会觉得「设了却没生效」。
+        if let Some(pending) = view.pending_shell_hotkey() {
+            window.push_notification((NotificationType::Warning, pending), cx);
+        }
 
         // 启动后查一次新版本：等窗口先画出来再查，不和启动抢带宽。
         // 没有新版本、或者根本没网，都保持安静——开机弹一句「已经是最新」是噪音。
@@ -930,20 +991,274 @@ impl RootView {
                 }
                 crate::platform::tray::TrayAction::ShowWindow => {
                     // 直接按进程找 HWND 显示，窗口隐藏时 gpui 的 handle 可能已失效。
-                    crate::platform::window::show();
-                    let _ = cx.update(|cx| {
-                        for handle in cx.windows() {
-                            let _ = handle.update(cx, |_root, window, _cx| {
-                                window.refresh();
-                                window.activate_window();
-                            });
-                        }
-                    });
+                    cx.update(show_window);
                 }
             }
         })
         .detach();
-    }    fn action_for_event(
+    }
+
+    /// 全局快捷键的等待循环：按下就把主窗口叫到前台。
+    ///
+    /// 阻塞在热键事件的通道上（见 `platform::hotkey::wait_press`），事件一到就醒，
+    /// 不是轮询。**录制态不响应**：用户正把那个组合「录」进去，此刻让它生效只会
+    /// 把焦点从设置弹框里抢走。
+    ///
+    /// 启动时一个组合都没注册上也要起这条循环：用户可能在设置里录一个新的，
+    /// 那时没有第二条循环去消费事件，新注册的键就会「按了没反应」。
+    fn start_hotkey_watch(&self, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        cx.spawn(async move |_weak, cx| loop {
+            // 等待放在后台执行器上：堵住的是一个工作项，不是这条任务。
+            let pressed = cx
+                .background_executor()
+                .spawn(async { crate::platform::hotkey::wait_press() })
+                .await;
+            if this.upgrade().is_none() {
+                break;
+            }
+            if !pressed {
+                continue;
+            }
+            let recording = this
+                .update(cx, |view, _cx| view.hotkey_recording)
+                .unwrap_or(false);
+            if recording {
+                continue;
+            }
+            log::info!("全局快捷键触发：显示主窗口");
+            cx.update(show_window);
+        })
+        .detach();
+    }
+
+    /// 应用级按键拦截：录制组合键，或者主窗口里按 1-9 直连固定的快捷方式。
+    ///
+    /// 拦截器在任何窗口、任何焦点下都会触发，所以这两条判断都得写在这里：
+    /// 弹框里与输入框里的数字是用户在打字，不是快捷键。
+    fn on_keystroke(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        // 录制只在设置弹框开着时有效。弹框被取消/点遮罩关掉之后这个标志必须
+        // 自己消失，否则按键会一直被吞掉，界面上看就是「键盘没反应」。
+        if self.hotkey_recording {
+            if window.has_active_dialog(cx) {
+                // 录制期间按下的键属于我们：不拦的话 Esc 会把弹框关掉、
+                // Enter 会顺带激活焦点所在的控件。
+                cx.stop_propagation();
+                self.record_hotkey(keystroke, window, cx);
+                return;
+            }
+            self.hotkey_recording = false;
+            self.hotkey_hint = None;
+        }
+
+        if window.has_active_dialog(cx) || window.has_focused_input(cx) {
+            return;
+        }
+        if !self.settings.shortcuts.number_keys {
+            return;
+        }
+        let Some(index) = number_key(keystroke) else {
+            return;
+        };
+        if self.login_pinned(index, window, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    /// 「录制」按钮被点：接下来按下的组合键都算它的。
+    fn start_hotkey_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 没有弹框时录制态没有任何界面能反映它，进入就只会吞按键。
+        if !window.has_active_dialog(cx) {
+            return;
+        }
+        self.hotkey_recording = true;
+        self.hotkey_hint = None;
+        cx.notify();
+    }
+
+    fn stop_hotkey_record(&mut self, cx: &mut Context<Self>) {
+        self.hotkey_recording = false;
+        self.hotkey_hint = None;
+        cx.notify();
+    }
+
+    /// 录制中收到一个按键。
+    ///
+    /// 约定与 clippi / ClipX 一致：`Esc` 取消、`Backspace` / `Delete` 清除、
+    /// 只按了修饰键就继续等。比手敲文本框少一整类错误——大小写、加号两侧的空格、
+    /// `Esc` 与 `Escape` 混用，而这些写错的代价都是「按了没反应」。
+    fn record_hotkey(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
+        let key = keystroke.key.to_ascii_lowercase();
+        if key == "escape" {
+            self.stop_hotkey_record(cx);
+            return;
+        }
+        if key == "backspace" || key == "delete" {
+            self.apply_hotkey("", t!("app.hotkey_cleared").to_string(), window, cx);
+            return;
+        }
+        let Some(combination) = crate::platform::hotkey::from_keystroke(keystroke) else {
+            // 只按了修饰键，或那个键不在可用的名字表里：继续等下一个。
+            self.hotkey_hint = Some(t!("app.hotkey_needs_modifier").to_string());
+            cx.notify();
+            return;
+        };
+        // 被别的程序占着的组合，和写法错误的症状一模一样（注册失败 → 按了没反应），
+        // 所以在按下的这一刻问一句系统，当场让人换一个。
+        //
+        // 两个例外不探测：
+        // * 录的正好是**当前生效**的那个：它正被我们自己占着，探测必然失败；
+        // * `Win+W` 这一族归资源管理器，探测同样必然失败，而那不是「打扰」而是
+        //   要接管——交给 `apply_hotkey` 去写系统的禁用列表。
+        let already_active = self
+            .hotkey
+            .as_ref()
+            .is_some_and(|hotkey| hotkey.is_active_value(&combination));
+        let shell_owned = crate::platform::hotkey::win_letter(&combination).is_some();
+        if !already_active && !shell_owned {
+            if let Err(error) = crate::platform::hotkey::probe_registerable(&combination) {
+                log::info!("快捷键 `{combination}` 已被占用：{error}");
+                self.hotkey_hint = Some(t!("app.hotkey_occupied").to_string());
+                cx.notify();
+                return;
+            }
+        }
+        self.apply_hotkey(&combination, t!("app.hotkey_saved").to_string(), window, cx);
+    }
+
+    /// 写入并立刻生效。
+    ///
+    /// 不等设置弹框的「保存」：全局快捷键是当场就能验证的东西，录完按下就该有
+    /// 反应；弹框里材质、语言、下载线路那几个下拉也是这个规矩（选中即生效、即落盘）。
+    /// 否则取消弹框会让界面显示的、实际注册的、配置里记的三者各说各话。
+    fn apply_hotkey(
+        &mut self,
+        combination: &str,
+        message: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = crate::platform::hotkey::win_letter(combination);
+        if self.hotkey.is_none() {
+            // 启动时管理器可能建不起来，这里再试一次（现在是主线程的消息循环里）。
+            self.hotkey = crate::platform::hotkey::Hotkey::start("").ok();
+        }
+        let result = match self.hotkey.as_mut() {
+            Some(hotkey) => hotkey.update(combination),
+            None => Err(t!("app.hotkey_unavailable").to_string()),
+        };
+        self.hotkey_recording = false;
+        match result {
+            Ok(()) => {
+                self.settings.shortcuts.open_window = combination.to_string();
+                // 现在才动注册表：只有换成功了才把上一次为 `Win+字母` 加的那一个
+                // 摘掉，换失败（旧组合装回去）时不该让系统那边先少一个字母。
+                release_shell_letter(&mut self.settings, wanted);
+                let _ = self.settings.save();
+                self.hotkey_hint = None;
+                self.status = message.clone();
+                self.toast(message, NotificationType::Success, window, cx);
+            }
+            Err(error) => {
+                // `Win+W` 这类组合归资源管理器，注册不上是必然的：把字母写进系统的
+                // 禁用列表，配置照存——资源管理器下次启动后才轮到我们。这不是失败，
+                // 但也确实还没生效，所以要说清楚。
+                if let Some(letter) = wanted {
+                    // 换了字母就得以新的为准：先摘上一次加的那个（`suppressed` 只记一个）。
+                    release_shell_letter(&mut self.settings, wanted);
+                    if suppress_shell_letter(&mut self.settings, letter) {
+                        self.settings.shortcuts.open_window = combination.to_string();
+                        let _ = self.settings.save();
+                        let pending = t!("app.hotkey_shell_pending").to_string();
+                        self.hotkey_hint = Some(pending.clone());
+                        self.status = pending.clone();
+                        self.toast(pending, NotificationType::Warning, window, cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+                // 其他情况如实报错：失败时 `update` 已经把旧组合装回去了，配置也保持原样。
+                log::warn!("全局快捷键没能生效：{error}");
+                self.hotkey_hint = Some(error.clone());
+                self.status = error.clone();
+                self.toast(error, NotificationType::Error, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 配置的 `Win+字母` 还没接管过来（等资源管理器重启）时的说明文字。
+    ///
+    /// 返回 `None` 表示没有这件事：组合不是 `Win+字母`，或者它已经生效了。
+    fn pending_shell_hotkey(&self) -> Option<String> {
+        let configured = self.settings.shortcuts.open_window.trim();
+        // 不是 `Win+字母` 就没有「接管」这回事。
+        crate::platform::hotkey::win_letter(configured)?;
+        let hotkey = self.hotkey.as_ref()?;
+        if hotkey.is_active_value(configured) {
+            return None;
+        }
+        let mut text = t!("app.hotkey_shell_pending").to_string();
+        // 这段时间里用户总得有个能用的键：把备用组合一起说出来。
+        if hotkey.fallback_used() && !hotkey.actual().is_empty() {
+            text.push(' ');
+            text.push_str(&t!("app.hotkey_fallback", key = hotkey.actual()));
+        }
+        Some(text)
+    }
+
+    /// 登录「最近登录」里固定的第 `index` 个（从 0 数）。没有这个位置返回 `false`。
+    fn login_pinned(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.pinned_entries().get(index).cloned() else {
+            return false;
+        };
+        log::info!("数字键直连固定项 #{}：{id}", index + 1);
+        self.login_service(id, window, cx);
+        true
+    }
+
+    /// 「最近登录」里固定的候选项，顺序与卡片区一致（就是 `pinned` 的顺序）。
+    ///
+    /// 过滤规则与卡片区同源：快捷方式被删掉、或者那条已经不是快捷方式，
+    /// 就不占号——否则按键会落到一个看不见的项上。
+    fn pinned_entries(&self) -> Vec<String> {
+        let Some(landscape) = &self.landscape else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = Vec::new();
+        for id in &self.settings.window.pinned {
+            if ids.iter().any(|known| known == id) {
+                continue;
+            }
+            if landscape
+                .service(id)
+                .is_some_and(|service| service.is_shortcut())
+            {
+                ids.push(id.clone());
+            }
+        }
+        ids
+    }
+
+    /// 固定项 → 卡片上的序号（1 起）。只有前 9 个：数字键只有 1-9。
+    fn pin_numbers(&self) -> HashMap<String, usize> {
+        if !self.settings.shortcuts.number_keys {
+            return HashMap::new();
+        }
+        self.pinned_entries()
+            .into_iter()
+            .take(9)
+            .enumerate()
+            .map(|(index, id)| (id, index + 1))
+            .collect()
+    }
+
+    fn action_for_event(
         &self,
         event: &crate::platform::tray::TrayEvent,
     ) -> Option<crate::platform::tray::TrayAction> {
@@ -2435,6 +2750,99 @@ impl RootView {
                         .into_any_element(),
                 ))
                 .child(row(
+                    t!("app.global_hotkey").to_string(),
+                    {
+                        let record_this = this.clone();
+                        let record_view = this.read(cx);
+                        let recording = record_view.hotkey_recording;
+                        let configured = record_view.settings.shortcuts.open_window.clone();
+                        let fallback = record_view
+                            .hotkey
+                            .as_ref()
+                            .is_some_and(|hotkey| hotkey.fallback_used());
+                        let actual = record_view
+                            .hotkey
+                            .as_ref()
+                            .map(|hotkey| hotkey.actual().to_string())
+                            .unwrap_or_default();
+                        let active = record_view
+                            .hotkey
+                            .as_ref()
+                            .is_some_and(|hotkey| hotkey.is_active());
+                        // 说明文字按当前状态挑：录制中讲操作，接管中/失效/回退如实说，
+                        // 平时只讲这个快捷键是干什么的。
+                        let hint = match record_view.hotkey_hint.as_ref() {
+                            Some(hint) => hint.clone(),
+                            None if recording => t!("app.hotkey_recording_hint").to_string(),
+                            None => match record_view.pending_shell_hotkey() {
+                                Some(pending) => pending,
+                                None if fallback => {
+                                    t!("app.hotkey_fallback", key = actual).to_string()
+                                }
+                                None if !configured.trim().is_empty() && !active => {
+                                    t!("app.hotkey_unavailable").to_string()
+                                }
+                                None => t!("app.global_hotkey_hint").to_string(),
+                            },
+                        };
+                        let label = if recording {
+                            t!("app.hotkey_recording").to_string()
+                        } else if configured.trim().is_empty() {
+                            t!("app.hotkey_idle").to_string()
+                        } else {
+                            configured
+                        };
+                        let button = Button::new("hotkey-record").label(label);
+                        let button = if recording { button.primary() } else { button };
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.25))
+                            .child(button.on_click(move |_, window, cx| {
+                                record_this.update(cx, |view, cx| {
+                                    view.start_hotkey_record(window, cx)
+                                });
+                            }))
+                            .child(
+                                div()
+                                    .text_size(rems(0.625))
+                                    .text_color(muted)
+                                    .child(hint),
+                            )
+                            .into_any_element()
+                    },
+                ))
+                .child(row(
+                    t!("app.number_keys").to_string(),
+                    {
+                        let keys_this = this.clone();
+                        let keys_on = this.read(cx).settings.shortcuts.number_keys;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(rems(0.25))
+                            .child(
+                                Checkbox::new("set-number-keys")
+                                    .checked(keys_on)
+                                    .label(t!("app.number_keys_enable").to_string())
+                                    .on_click(move |value: &bool, _window, cx| {
+                                        keys_this.update(cx, |view, cx| {
+                                            view.settings.shortcuts.number_keys = *value;
+                                            let _ = view.settings.save();
+                                            cx.notify();
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(rems(0.625))
+                                    .text_color(muted)
+                                    .child(t!("app.number_keys_hint").to_string()),
+                            )
+                            .into_any_element()
+                    },
+                ))
+                .child(row(
                     t!("app.logging").to_string(),
                     Checkbox::new("set-logging")
                         .checked(logging_value)
@@ -2691,6 +3099,10 @@ impl RootView {
         }
         let _ = self.settings.save();
         self.settings_target = false;
+        // 弹框关了就不再录制：否则按键会被一直吞掉，而界面上没有任何地方
+        // 还显示着「正在录制」。
+        self.hotkey_recording = false;
+        self.hotkey_hint = None;
         self.status = t!("app.settings_saved").to_string();
         cx.notify();
     }
@@ -3783,9 +4195,18 @@ impl RootView {
                     recent_ids.push(id.clone());
                 }
             }
+            // 固定项 → 卡片上的数字序号（1-9 直连）。放在这里统一算一次：
+            // 卡片区那几处渲染与按键登录必须用同一份映射，否则号码会错位。
+            let pin_numbers = self.pin_numbers();
             if !recent_ids.is_empty() {
+                let title = if pin_numbers.is_empty() {
+                    t!("app.recent").to_string()
+                } else {
+                    // 有固定项时把玩法写在标题上：卡片角落那个数字不解释没人看得懂。
+                    t!("app.recent_numbered").to_string()
+                };
                 content = content
-                    .child(section_title("最近登录", muted))
+                    .child(section_title(&title, muted))
                     .child(card_grid(
                         recent_ids
                             .iter()
@@ -3793,7 +4214,15 @@ impl RootView {
                             // 只展示快捷方式：工作区里直接挂的基础系统与未配置的
                             // 裸 Reference 都不是可登录的快捷方式。
                             .filter(|service| service.is_shortcut())
-                            .map(|service| self.shortcut_card(service, landscape, true, cx))
+                            .map(|service| {
+                                self.shortcut_card(
+                                    service,
+                                    landscape,
+                                    true,
+                                    pin_numbers.get(&service.uuid).copied(),
+                                    cx,
+                                )
+                            })
                             .collect(),
                     ));
             }
@@ -3809,7 +4238,15 @@ impl RootView {
                             // 只展示快捷方式：工作区里直接挂的基础系统与未配置的
                             // 裸 Reference 都不是可登录的快捷方式。
                             .filter(|service| service.is_shortcut())
-                            .map(|service| self.shortcut_card(service, landscape, false, cx))
+                            .map(|service| {
+                                self.shortcut_card(
+                                    service,
+                                    landscape,
+                                    false,
+                                    pin_numbers.get(&service.uuid).copied(),
+                                    cx,
+                                )
+                            })
                             .collect(),
                     ));
             }
@@ -3824,11 +4261,13 @@ impl RootView {
             .child(content)
     }
 
+    /// `pin_number`：固定项的序号（1 起）。`None` = 不是固定项，或数字键功能关着。
     fn shortcut_card(
         &self,
         service: &Service,
         landscape: &Landscape,
         in_recent: bool,
+        pin_number: Option<usize>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.selected.as_deref() == Some(service.uuid.as_str());
@@ -3943,6 +4382,23 @@ impl RootView {
                                     .text_sm()
                                     .child(name),
                             )
+                            // 固定项的序号：在主窗口里按这个数字键就直接登录它。
+                            // 与「最近登录」的顺序同源（见 `pin_numbers`）。
+                            // 中性色而不走循环色：客户端号已经占用了那套颜色。
+                            .child(match pin_number {
+                                Some(number) => div()
+                                    .h(rems(0.9375))
+                                    .px(rems(0.3125))
+                                    .flex_shrink_0()
+                                    .rounded(rems(0.25))
+                                    .bg(muted.opacity(0.16))
+                                    .text_size(rems(0.59375))
+                                    .flex()
+                                    .items_center()
+                                    .child(number.to_string())
+                                    .into_any_element(),
+                                None => div().into_any_element(),
+                            })
                             .child(if pinned {
                                 Icon::new(IconName::Star)
                                     .size_3()
@@ -4612,6 +5068,96 @@ fn element_id(prefix: &'static str, value: &str) -> ElementId {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     ElementId::from((prefix, hasher.finish()))
+}
+
+/// 把主窗口叫到前台。
+///
+/// 先按进程找 HWND 显示：窗口收进托盘时走的是 `ShowWindow(SW_HIDE)`，gpui 那边
+/// 可能还认为它「可见」，单靠 `activate_window` 叫不回来。之后再让 gpui 重绘
+/// ——`SW_SHOW` 恢复出来的窗口没有重绘过，会是一张空白。
+fn show_window(cx: &mut App) {
+    crate::platform::window::show();
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_root, window, _cx| {
+            window.refresh();
+            window.activate_window();
+        });
+    }
+}
+
+/// 从系统的 `DisabledHotkeys` 里摘掉我们加过的那一个字母。
+///
+/// `keep` 是这次想要的组合对应的字母：还是它就不动——禁着它，资源管理器才不会
+/// 在下次启动时把 `Win+W` 又抢回去。换键、清空、或者改成别的组合时才摘。
+///
+/// **只摘我们自己加的**：`DisabledHotkeys` 是用户的字母集合，用户可能早就为别的
+/// 原因设过别的字母；配置里记着哪个是我们加的，摘的时候照着摘。
+fn release_shell_letter(settings: &mut AppSettings, keep: Option<char>) {
+    let Some(stored) = settings.shortcuts.suppressed.chars().next() else {
+        return;
+    };
+    if keep.is_some_and(|letter| letter.eq_ignore_ascii_case(&stored)) {
+        return;
+    }
+    match crate::platform::hotkey::release_system_win_letter(stored) {
+        Ok(()) => log::info!("已撤销对 Win+{} 的禁用", stored.to_ascii_uppercase()),
+        Err(error) => {
+            // 摘失败就别清记号：字母还在系统里禁着，下次再试一次。清了记号，
+            // 我们就再也认不出那是自己加的，用户的 `Win+W` 会一直被禁下去。
+            log::warn!("撤销对 Win+{stored} 的禁用失败：{error}");
+            return;
+        }
+    }
+    settings.shortcuts.suppressed.clear();
+    let _ = settings.save();
+}
+
+/// 把 `Win+字母` 的字母写进系统的 `DisabledHotkeys`，并记下「这个是我们加的」。
+///
+/// **写入本身不生效**：资源管理器只在启动时读这个值，所以要等它重启（或重新
+/// 登录）。返回是否已经写进去（值里本来就有也算——那种情况不是我们加的，
+/// 也就不记在名下，将来不该由我们删）。
+fn suppress_shell_letter(settings: &mut AppSettings, letter: char) -> bool {
+    if settings
+        .shortcuts
+        .suppressed
+        .chars()
+        .next()
+        .is_some_and(|stored| stored.eq_ignore_ascii_case(&letter))
+    {
+        return true;
+    }
+    match crate::platform::hotkey::suppress_system_win_letter(letter) {
+        Ok(ours) => {
+            if ours {
+                settings.shortcuts.suppressed = letter.to_ascii_uppercase().to_string();
+                let _ = settings.save();
+            }
+            true
+        }
+        Err(error) => {
+            log::warn!("写系统的禁用列表失败：{error}");
+            false
+        }
+    }
+}
+
+/// 按键 → 「最近登录」里的第几项（从 0 数）；不是裸数字键就返回 `None`。
+///
+/// 带修饰键的组合一律不算：那是别的快捷键。`Shift` 也算修饰——`Shift+1` 打出来
+/// 是「!」，用户按它想表达的肯定不是「第 1 个」。
+fn number_key(keystroke: &Keystroke) -> Option<usize> {
+    let modifiers = keystroke.modifiers;
+    if modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform {
+        return None;
+    }
+    let mut chars = keystroke.key.chars();
+    let digit = chars.next()?.to_digit(10)?;
+    // 只认单字符键名：`f1`、`num1` 这类都不该被当成序号。
+    if chars.next().is_some() {
+        return None;
+    }
+    (1..=9).contains(&digit).then(|| digit as usize - 1)
 }
 
 impl Render for RootView {
