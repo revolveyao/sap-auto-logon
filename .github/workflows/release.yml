@@ -12,7 +12,12 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
+      # 必须取全量历史与标签：浅克隆里 `refs/tags/v0.2.x` 只是个指向提交的轻量
+      # ref，`%(contents)` 会悄悄变成提交标题——发布说明于是永远是提交标题。
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -50,7 +55,12 @@ jobs:
           path: dist/*.exe
           if-no-files-found: error
 
-      # 发布说明直接取 tag 的注解正文：打标签时用 `git tag -a v0.2.x -m "改动说明"`。
+      # 发布说明直接取 tag 的注解正文：打标签时用 `git tag -a v0.2.x -F 说明文件`。
+      #
+      # `git cat-file -t` 是这里唯一可信的判据：ref 若是注释标签会返回 `tag`，
+      # 而浅克隆拿到的那种「指向提交的 ref」会返回 `commit`——那时 `%(contents)`
+      # 给的是提交标题，不是说明正文，静默用下去发布页就只有一行标题。
+      #
       # 不走 `$GITHUB_OUTPUT` 的多行 heredoc——那条路实测只保留第一行，
       # 改成写文件再交给 gh，多行原样保留。
       - name: Release
@@ -59,11 +69,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $notes = git for-each-ref --format='%(contents)' "refs/tags/$env:GITHUB_REF_NAME"
+          $ref = "refs/tags/$env:GITHUB_REF_NAME"
+          $notes = $null
+          if ("$(git cat-file -t $ref 2>$null)" -eq 'tag') {
+            $notes = git for-each-ref --format='%(contents)' $ref
+          } else {
+            Write-Warning "tag ref 不是注释标签，读不到注解正文"
+          }
           if ([string]::IsNullOrWhiteSpace($notes)) {
             $notes = git log -1 --pretty=format:'%s'
-            Write-Warning "tag 没有注解正文，回退到最新提交信息"
+            Write-Warning "回退到最新提交信息"
           }
           Set-Content -Path release-notes.md -Value $notes.Trim() -Encoding utf8NoBOM
           $files = @(Get-ChildItem dist/*.exe | ForEach-Object { $_.FullName })
           gh release create $env:GITHUB_REF_NAME @files --title $env:GITHUB_REF_NAME --notes-file release-notes.md
+          if ($LASTEXITCODE -ne 0) {
+            # 同一个标签重跑：发布已存在，安装包也挂在里面了，只更新正文。
+            Write-Warning "发布已存在，改为更新正文"
+            gh release edit $env:GITHUB_REF_NAME --notes-file release-notes.md
+            if ($LASTEXITCODE -ne 0) { throw "既不能创建也不能更新 $env:GITHUB_REF_NAME" }
+          }
